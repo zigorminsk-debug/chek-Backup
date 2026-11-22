@@ -109,7 +109,9 @@ jobs:
         run: go mod tidy
 
       - name: Test
-        run: go test ./internal/...
+        # internal/ui needs the desktop OpenGL/X11 headers on Linux; it is
+        # tested in the Windows job and built for Android below.
+        run: go test $(go list ./internal/... | grep -v /internal/ui)
 
       - name: Install fyne tool
         run: go install fyne.io/tools/cmd/fyne@latest
