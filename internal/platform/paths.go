@@ -7,15 +7,24 @@ package platform
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // AppName is used for the data directory, the mutex and the autostart value.
 const AppName = "ChekBackup"
 
 // DataDir returns the per-user directory that holds the configuration, the
-// log and the state file. On Windows this is %APPDATA%\ChekBackup.
+// log and the state file. On Windows this is %APPDATA%\ChekBackup, on
+// Android the private files directory of the app.
 func DataDir() (string, error) {
 	base, err := os.UserConfigDir()
+	if runtime.GOOS == "android" {
+		// Android has no HOME; the app's private files directory is
+		// exported by the Fyne/gomobile runtime as FILESDIR.
+		if files := os.Getenv("FILESDIR"); files != "" {
+			base, err = files, nil
+		}
+	}
 	if err != nil {
 		base = os.TempDir()
 	}
@@ -65,4 +74,13 @@ func ReportsDir() (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+// ClientsPath is the location of the client list (clients.json).
+func ClientsPath() (string, error) {
+	dir, err := DataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "clients.json"), nil
 }

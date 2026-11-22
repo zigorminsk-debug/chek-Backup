@@ -16,6 +16,17 @@ import (
 	"github.com/zigorminsk-debug/chek-Backup/internal/platform"
 )
 
+// groupByOptions maps the labels of the client grouping to config values.
+var groupByOptions = []struct {
+	Label string
+	Mode  string
+}{
+	{"По адресу отправителя", config.GroupBySender},
+	{"По домену отправителя", config.GroupByDomain},
+	{"По имени отправителя", config.GroupByName},
+	{"По теме письма", config.GroupBySubject},
+}
+
 // tlsOptions maps the user visible labels to configuration values.
 var tlsOptions = []struct {
 	Label string
@@ -51,6 +62,17 @@ type settingsForm struct {
 	maxLogSize   *widget.Entry
 	runOnStartup *widget.Check
 	autostart    *widget.Check
+
+	clientsEnabled  *widget.Check
+	clientsAt       *widget.Entry
+	clientsGroupBy  *widget.Select
+	clientsPattern  *widget.Entry
+	clientsRules    *widget.Entry
+	clientsSilence  *widget.Entry
+	clientsErrors   *widget.Entry
+	clientsInitial  *widget.Entry
+	clientsExpected *widget.Check
+	clientsShowOK   *widget.Check
 
 	onSuccess   *widget.Check
 	onWarning   *widget.Check
@@ -177,8 +199,10 @@ func (u *UI) buildSettingsWindow() fyne.Window {
 		widget.NewFormItem("Максимум писем", f.maxMessages),
 		widget.NewFormItem("Размер журнала, МБ", f.maxLogSize),
 		widget.NewFormItem("", f.runOnStartup),
-		widget.NewFormItem("", f.autostart),
 	)
+	if !isMobile() {
+		scheduleForm.Append("", f.autostart)
+	}
 
 	f.onSuccess = widget.NewCheck("Об успешном бэкапе", nil)
 	f.onSuccess.SetChecked(cfg.Notify.OnSuccess)
@@ -203,10 +227,60 @@ func (u *UI) buildSettingsWindow() fyne.Window {
 		widget.NewFormItem("", f.sound),
 	)
 
+	f.clientsEnabled = widget.NewCheck("Каждый день показывать таблицу клиентов", nil)
+	f.clientsEnabled.SetChecked(cfg.Clients.Enabled)
+	f.clientsAt = widget.NewEntry()
+	f.clientsAt.SetText(cfg.Clients.DailyAt)
+	f.clientsAt.SetPlaceHolder("09:20")
+	groupLabels := make([]string, 0, len(groupByOptions))
+	groupSelected := groupByOptions[0].Label
+	for _, o := range groupByOptions {
+		groupLabels = append(groupLabels, o.Label)
+		if o.Mode == cfg.Clients.GroupBy {
+			groupSelected = o.Label
+		}
+	}
+	f.clientsGroupBy = widget.NewSelect(groupLabels, nil)
+	f.clientsGroupBy.SetSelected(groupSelected)
+	f.clientsPattern = widget.NewEntry()
+	f.clientsPattern.SetText(cfg.Clients.SubjectPattern)
+	f.clientsPattern.SetPlaceHolder(`например: клиент:\s*(.+)  — пусто: тема без слов о статусе, дат и чисел`)
+	f.clientsRules = newMultiLine(cfg.Clients.Rules)
+	f.clientsRules.SetPlaceHolder("ООО Ромашка = romashka.by|ромашк")
+	f.clientsSilence = widget.NewEntry()
+	f.clientsSilence.SetText(strconv.Itoa(cfg.Clients.SilenceHours))
+	f.clientsErrors = widget.NewEntry()
+	f.clientsErrors.SetText(strconv.Itoa(cfg.Clients.ErrorWindowHours))
+	f.clientsInitial = widget.NewEntry()
+	f.clientsInitial.SetText(strconv.Itoa(cfg.Clients.InitialDays))
+	f.clientsExpected = widget.NewCheck("Клиенты — только ожидаемые отправители (вкладка «Правила»)", nil)
+	f.clientsExpected.SetChecked(cfg.Clients.OnlyExpectedSenders)
+	f.clientsShowOK = widget.NewCheck("Показывать таблицу, даже если проблем нет", nil)
+	f.clientsShowOK.SetChecked(cfg.Clients.ShowWhenOK)
+
+	clientsForm := widget.NewForm(
+		widget.NewFormItem("", f.clientsEnabled),
+		widget.NewFormItem("Время таблицы", f.clientsAt),
+		widget.NewFormItem("Определять клиента", f.clientsGroupBy),
+		widget.NewFormItem("Шаблон в теме", f.clientsPattern),
+		widget.NewFormItem("Правила клиентов", f.clientsRules),
+		widget.NewFormItem("Нет писем дольше, ч", f.clientsSilence),
+		widget.NewFormItem("Ошибки за последние, ч", f.clientsErrors),
+		widget.NewFormItem("Первый сбор, дней", f.clientsInitial),
+		widget.NewFormItem("", f.clientsExpected),
+		widget.NewFormItem("", f.clientsShowOK),
+	)
+	clientsHint := widget.NewLabel("Правила клиентов — строки «Клиент = регулярное выражение»: выражение ищется в отправителе и теме, " +
+		"совпавшие письма относятся к этому клиенту. Остальные письма группируются выбранным способом; письма, отправленные " +
+		"с адреса самого ящика, группируются по теме. В таблицу попадают клиенты с ошибками бэкапа за указанное время и клиенты, " +
+		"от которых нет писем дольше порога (порог можно задать каждому клиенту отдельно в окне «Клиенты»).")
+	clientsHint.Wrapping = fyne.TextWrapWord
+
 	tabs := container.NewAppTabs(
 		container.NewTabItem("Почта", container.NewVScroll(container.NewPadded(imapForm))),
 		container.NewTabItem("Правила", container.NewVScroll(container.NewPadded(container.NewVBox(rulesForm, rulesHint)))),
 		container.NewTabItem("Расписание", container.NewVScroll(container.NewPadded(scheduleForm))),
+		container.NewTabItem("Клиенты", container.NewVScroll(container.NewPadded(container.NewVBox(clientsForm, clientsHint)))),
 		container.NewTabItem("Уведомления", container.NewVScroll(container.NewPadded(notifyForm))),
 	)
 
@@ -219,7 +293,7 @@ func (u *UI) buildSettingsWindow() fyne.Window {
 		w.Hide()
 	})
 
-	footer := container.NewHBox(
+	footer := buttonRow(
 		f.saveBtn,
 		f.testBtn,
 		f.diagBtn,
@@ -350,6 +424,33 @@ func (f *settingsForm) collect() (*config.Config, error) {
 	}
 	cfg.Schedule.RunOnStartup = f.runOnStartup.Checked
 	cfg.Autostart = f.autostart.Checked
+
+	cfg.Clients.Enabled = f.clientsEnabled.Checked
+	cfg.Clients.DailyAt = strings.TrimSpace(f.clientsAt.Text)
+	for _, o := range groupByOptions {
+		if o.Label == f.clientsGroupBy.Selected {
+			cfg.Clients.GroupBy = o.Mode
+		}
+	}
+	cfg.Clients.SubjectPattern = strings.TrimSpace(f.clientsPattern.Text)
+	cfg.Clients.Rules = splitLines(f.clientsRules.Text)
+	for _, item := range []struct {
+		entry *widget.Entry
+		dst   *int
+		name  string
+	}{
+		{f.clientsSilence, &cfg.Clients.SilenceHours, "порог «нет писем»"},
+		{f.clientsErrors, &cfg.Clients.ErrorWindowHours, "окно ошибок"},
+		{f.clientsInitial, &cfg.Clients.InitialDays, "период первого сбора"},
+	} {
+		v, convErr := strconv.Atoi(strings.TrimSpace(item.entry.Text))
+		if convErr != nil || v <= 0 {
+			return nil, fmt.Errorf("%s должен быть положительным числом", item.name)
+		}
+		*item.dst = v
+	}
+	cfg.Clients.OnlyExpectedSenders = f.clientsExpected.Checked
+	cfg.Clients.ShowWhenOK = f.clientsShowOK.Checked
 
 	cfg.Notify.OnSuccess = f.onSuccess.Checked
 	cfg.Notify.OnWarning = f.onWarning.Checked

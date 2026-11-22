@@ -96,12 +96,56 @@ type Notify struct {
 	Sound       bool `json:"sound"`
 }
 
+// Client grouping modes: how a message is attributed to a client.
+const (
+	GroupBySender  = "sender"  // sender address
+	GroupByDomain  = "domain"  // sender domain
+	GroupByName    = "name"    // sender display name
+	GroupBySubject = "subject" // derived from the subject
+)
+
+// Clients configures the list of clients that send backup reports and the
+// daily table with backup failures and silent clients.
+type Clients struct {
+	// Enabled turns on the daily table.
+	Enabled bool `json:"enabled"`
+	// DailyAt is the local time of the daily table, "HH:MM".
+	DailyAt string `json:"dailyAt"`
+	// GroupBy decides how a message is attributed to a client when no rule
+	// matches: sender, domain, name or subject.
+	GroupBy string `json:"groupBy"`
+	// SubjectPattern is a regular expression whose first capture group is
+	// the client name (used for GroupBy=subject and for messages sent from
+	// the mailbox address itself). Empty means a built-in cleanup of the
+	// subject (status words, dates and numbers are removed).
+	SubjectPattern string `json:"subjectPattern"`
+	// Rules are lines "Клиент = регулярное выражение"; the expression is
+	// matched against "From" and "Subject" and has priority over GroupBy.
+	Rules []string `json:"rules"`
+	// SilenceHours: a client is reported when no message arrived for longer.
+	SilenceHours int `json:"silenceHours"`
+	// ErrorWindowHours: failures newer than this are reported.
+	ErrorWindowHours int `json:"errorWindowHours"`
+	// OnlyExpectedSenders restricts the clients to the expected senders.
+	OnlyExpectedSenders bool `json:"onlyExpectedSenders"`
+	// InitialDays is the period read when the client list is still empty.
+	InitialDays int `json:"initialDays"`
+	// ShowWhenOK opens the table even when there are no problems.
+	ShowWhenOK bool `json:"showWhenOK"`
+}
+
+// Time returns hour and minute of the daily client table.
+func (c Clients) Time() (hour int, minute int, err error) {
+	return ParseClock(c.DailyAt)
+}
+
 // Config is the root of the configuration file.
 type Config struct {
 	IMAP         IMAP     `json:"imap"`
 	Rules        Rules    `json:"rules"`
 	Schedule     Schedule `json:"schedule"`
 	Notify       Notify   `json:"notify"`
+	Clients      Clients  `json:"clients"`
 	Autostart    bool     `json:"autostart"`
 	MaxLogSizeMB int      `json:"maxLogSizeMB"`
 	// MaxMessagesPerCheck caps the number of message bodies that are
@@ -146,6 +190,16 @@ func Default() *Config {
 			AlertWindow: true,
 			Sound:       true,
 		},
+		Clients: Clients{
+			Enabled:          true,
+			DailyAt:          "09:20",
+			GroupBy:          GroupBySender,
+			Rules:            []string{},
+			SilenceHours:     48,
+			ErrorWindowHours: 24,
+			InitialDays:      30,
+			ShowWhenOK:       true,
+		},
 		Autostart:           true,
 		MaxLogSizeMB:        5,
 		MaxMessagesPerCheck: 25,
@@ -162,6 +216,7 @@ func (c *Config) Clone() *Config {
 	cp.Rules.FailurePatterns = append([]string(nil), c.Rules.FailurePatterns...)
 	cp.Rules.SuccessPatterns = append([]string(nil), c.Rules.SuccessPatterns...)
 	cp.Rules.IgnorePatterns = append([]string(nil), c.Rules.IgnorePatterns...)
+	cp.Clients.Rules = append([]string(nil), c.Clients.Rules...)
 	return &cp
 }
 
@@ -268,6 +323,49 @@ func (c *Config) Normalize() {
 	if c.MaxMessagesPerCheck <= 0 {
 		c.MaxMessagesPerCheck = d.MaxMessagesPerCheck
 	}
+	if strings.TrimSpace(c.Clients.DailyAt) == "" {
+		c.Clients.DailyAt = d.Clients.DailyAt
+	}
+	switch c.Clients.GroupBy {
+	case GroupBySender, GroupByDomain, GroupByName, GroupBySubject:
+	default:
+		c.Clients.GroupBy = GroupBySender
+	}
+	if c.Clients.SilenceHours <= 0 {
+		c.Clients.SilenceHours = d.Clients.SilenceHours
+	}
+	if c.Clients.ErrorWindowHours <= 0 {
+		c.Clients.ErrorWindowHours = d.Clients.ErrorWindowHours
+	}
+	if c.Clients.InitialDays <= 0 {
+		c.Clients.InitialDays = d.Clients.InitialDays
+	}
+	if c.Clients.Rules == nil {
+		c.Clients.Rules = []string{}
+	}
+}
+
+// ParseClientRule splits a line "Клиент = регулярное выражение". Lines without
+// "=" use the expression itself as the client name.
+func ParseClientRule(line string) (name, pattern string, err error) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", "", errors.New("пустое правило")
+	}
+	if i := strings.Index(line, "="); i >= 0 {
+		name = strings.TrimSpace(line[:i])
+		pattern = strings.TrimSpace(line[i+1:])
+	} else {
+		pattern = line
+		name = line
+	}
+	if name == "" || pattern == "" {
+		return "", "", fmt.Errorf("правило клиента %q: нужно «Клиент = выражение»", line)
+	}
+	if _, err := regexp.Compile("(?i)" + pattern); err != nil {
+		return "", "", fmt.Errorf("правило клиента %q: %w", line, err)
+	}
+	return name, pattern, nil
 }
 
 // Validate reports configuration problems that prevent a check from running.
@@ -292,6 +390,28 @@ func (c *Config) Validate() error {
 	for _, p := range c.Rules.IgnorePatterns {
 		if _, err := regexp.Compile(p); err != nil {
 			return fmt.Errorf("некорректное регулярное выражение %q: %w", p, err)
+		}
+	}
+	if c.Clients.Enabled {
+		if _, _, err := c.Clients.Time(); err != nil {
+			return fmt.Errorf("время таблицы клиентов: %w", err)
+		}
+	}
+	if p := strings.TrimSpace(c.Clients.SubjectPattern); p != "" {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return fmt.Errorf("некорректный шаблон клиента в теме %q: %w", p, err)
+		}
+		if re.NumSubexp() < 1 {
+			return fmt.Errorf("шаблон клиента в теме %q должен содержать группу в скобках с именем клиента", p)
+		}
+	}
+	for _, line := range c.Clients.Rules {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if _, _, err := ParseClientRule(line); err != nil {
+			return err
 		}
 	}
 	return nil

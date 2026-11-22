@@ -69,6 +69,10 @@ type Options struct {
 	FetchBodies bool
 	// MaxBodies caps the number of downloaded messages (newest first).
 	MaxBodies int
+	// BodiesWhenUnclassified downloads a message (within MaxBodies) only
+	// when its subject does not reveal success or failure. It is ignored
+	// when FetchBodies is set.
+	BodiesWhenUnclassified bool
 	// OnlyExpected keeps only messages from the expected senders.
 	OnlyExpected bool
 	// Location is used to group messages by day; time.Local by default.
@@ -107,6 +111,10 @@ type Message struct {
 	// Class is "success", "failure" or "unknown" for backup reports (from
 	// an expected sender and not ignored) and empty for other messages.
 	Class string `json:"class,omitempty"`
+	// Result is the classification of every message that is not ignored,
+	// regardless of the sender ("success", "failure", "unknown"). It is used
+	// for the per client statistics where reports come from many senders.
+	Result string `json:"result,omitempty"`
 	// Rule describes the pattern that decided the class.
 	Rule        string             `json:"rule,omitempty"`
 	BodyLoaded  bool               `json:"bodyLoaded"`
@@ -357,7 +365,11 @@ func (c *Collector) Collect(ctx context.Context, opt Options) (*Report, error) {
 		m := &rep.Messages[i]
 		progress(opt, "Анализ писем", i, total)
 		text := ""
-		if opt.FetchBodies {
+		needBody := opt.FetchBodies
+		if !needBody && opt.BodiesWhenUnclassified && !c.matcher.SubjectOnly() {
+			needBody = c.matcher.ClassifySubject(m.Subject).Class == rules.Unknown
+		}
+		if needBody {
 			if bodies < opt.MaxBodies {
 				raw, fetchErr := mailbox.RawMessage(ctx, m.UID)
 				bodies++
@@ -381,11 +393,14 @@ func (c *Collector) Collect(ctx context.Context, opt Options) (*Report, error) {
 			}
 		}
 		m.Ignored = c.matcher.Ignored(m.Subject, text)
-		if m.Expected && !m.Ignored {
+		if !m.Ignored {
 			out := c.matcher.Classify(m.Subject, text)
-			m.Class = out.Class.String()
+			m.Result = out.Class.String()
 			if out.Pattern != "" {
 				m.Rule = out.Field + ": " + out.Pattern
+			}
+			if m.Expected {
+				m.Class = m.Result
 			}
 		}
 	}

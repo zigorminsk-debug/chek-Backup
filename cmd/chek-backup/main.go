@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zigorminsk-debug/chek-Backup/internal/checker"
+	"github.com/zigorminsk-debug/chek-Backup/internal/clients"
 	"github.com/zigorminsk-debug/chek-Backup/internal/collector"
 	"github.com/zigorminsk-debug/chek-Backup/internal/config"
 	"github.com/zigorminsk-debug/chek-Backup/internal/logx"
@@ -34,6 +35,7 @@ func main() {
 	collectDays := flag.Int("days", 30, "для -collect: сколько последних дней собирать (0 — весь ящик)")
 	collectOut := flag.String("out", "", "для -collect: папка или файл отчёта (.csv, .json, .txt); по умолчанию %APPDATA%\\ChekBackup\\reports")
 	headersOnly := flag.Bool("headers-only", false, "для -collect: читать только заголовки, не загружая письма")
+	clientsFlag := flag.Bool("clients", false, "обновить список клиентов по почте, вывести таблицу ошибок и молчащих клиентов и выйти")
 	flag.Parse()
 
 	if *showVersion {
@@ -99,6 +101,15 @@ func main() {
 		return
 	}
 
+	if *clientsFlag {
+		if err := runClientsCLI(cfg, log); err != nil {
+			log.Errorf("таблица клиентов: %v", err)
+			_ = log.Close()
+			os.Exit(1)
+		}
+		return
+	}
+
 	alreadyRunning, release, err := platform.SingleInstance(platform.AppName)
 	if err != nil {
 		log.Warnf("не удалось проверить единственность экземпляра: %v", err)
@@ -132,6 +143,12 @@ type controller struct {
 	sched   *scheduler.Scheduler
 
 	checkMu sync.Mutex
+
+	// Client list and the daily client table.
+	clientsMu    sync.Mutex
+	clients      *clients.Store
+	clientsRun   sync.Mutex
+	clientsSched *scheduler.Scheduler
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -168,6 +185,13 @@ func (c *controller) run() {
 		TestConfig:  c.testConfig,
 		Diagnose:    c.diagnose,
 		CollectMail: c.collectMail,
+		RefreshClients: func() {
+			go c.runClients("вручную", true)
+		},
+		ClientsTable: c.clientsTable,
+		EditClient:   c.editClient,
+		ClientInfo:   c.clientInfo,
+		OnForeground: c.onForeground,
 		ReportsDir: func() string {
 			dir, _ := platform.ReportsDir()
 			return dir
@@ -187,6 +211,9 @@ func (c *controller) run() {
 	c.ui.SetAutostartState(platform.AutostartEnabled())
 
 	c.startScheduler()
+	c.loadClients()
+	c.startClientsScheduler()
+	c.catchUpClients()
 
 	if c.firstRun {
 		// First start: let the user fill in the mailbox credentials.
@@ -222,6 +249,12 @@ func (c *controller) run() {
 	c.mu.Unlock()
 	if sched != nil {
 		sched.Stop()
+	}
+	c.mu.Lock()
+	clientsSched := c.clientsSched
+	c.mu.Unlock()
+	if clientsSched != nil {
+		clientsSched.Stop()
 	}
 }
 
@@ -318,6 +351,7 @@ func (c *controller) saveConfig(cfg *config.Config) error {
 	c.log.Infof("настройки обновлены: %s@%s, проверка в %s, окно %d ч",
 		cfg.IMAP.Username, cfg.IMAP.Host, cfg.Schedule.DailyAt, cfg.Schedule.LookbackHours)
 	c.startScheduler()
+	c.startClientsScheduler()
 	return nil
 }
 
@@ -355,7 +389,9 @@ func (c *controller) collectMail(ctx context.Context, opt collector.Options) (*c
 	c.mu.Lock()
 	cfg := c.cfg
 	c.mu.Unlock()
-	return collectAndSave(ctx, cfg, c.log, opt, "")
+	rep, files, err := collectAndSave(ctx, cfg, c.log, opt, "")
+	c.recordClients(cfg, rep)
+	return rep, files, err
 }
 
 // collectAndSave runs one collection. out is a folder or a file name; an empty

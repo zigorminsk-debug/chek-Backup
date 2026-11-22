@@ -22,6 +22,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/zigorminsk-debug/chek-Backup/internal/checker"
+	"github.com/zigorminsk-debug/chek-Backup/internal/clients"
 	"github.com/zigorminsk-debug/chek-Backup/internal/collector"
 	"github.com/zigorminsk-debug/chek-Backup/internal/config"
 	"github.com/zigorminsk-debug/chek-Backup/internal/logx"
@@ -51,6 +52,18 @@ type Callbacks struct {
 	CollectMail func(ctx context.Context, opt collector.Options) (*collector.Report, collector.Files, error)
 	// ReportsDir returns the folder with the saved mail reports.
 	ReportsDir func() string
+	// RefreshClients reads the new mail and rebuilds the client table in
+	// the background; the result arrives through ShowClients.
+	RefreshClients func()
+	// ClientsTable builds the client table from the stored history.
+	ClientsTable func() *clients.Table
+	// EditClient renames a client, changes its tracking or deletes it.
+	EditClient func(key string, e clients.Edit) (*clients.Table, error)
+	// ClientInfo returns one client with its history.
+	ClientInfo func(key string) (clients.Client, bool)
+	// OnForeground is called when the app comes to the foreground (on
+	// Android this is the moment to catch up missed scheduled work).
+	OnForeground func()
 	// Quit terminates the application.
 	Quit func()
 	// LogPath returns the log file location.
@@ -78,6 +91,7 @@ type UI struct {
 	alertWin    fyne.Window
 	settingsWin fyne.Window
 	mailWin     *mailReportWindow
+	clientsWin  *clientsWindow
 
 	checking     bool
 	last         checker.Result
@@ -87,6 +101,8 @@ type UI struct {
 	statusOpen   bool
 	settingsOpen bool
 	mailOpen     bool
+	clientsOpen  bool
+	clientsBusy  bool
 
 	// Status window widgets.
 	statusTitle    *canvas.Text
@@ -139,8 +155,48 @@ func loadResource(name string) fyne.Resource {
 	return fyne.NewStaticResource(name, data)
 }
 
+// isMobile reports whether the app runs on a phone or tablet (Android).
+func isMobile() bool {
+	if d := fyne.CurrentDevice(); d != nil {
+		return d.IsMobile()
+	}
+	return false
+}
+
+// buttonRow lays out buttons in a row on the desktop and in a two column grid
+// on a phone, where a long row does not fit the screen.
+func buttonRow(objs ...fyne.CanvasObject) *fyne.Container {
+	if !isMobile() {
+		return container.NewHBox(objs...)
+	}
+	var buttons []fyne.CanvasObject
+	for _, o := range objs {
+		if _, spacer := o.(layout.SpacerObject); spacer {
+			continue
+		}
+		buttons = append(buttons, o)
+	}
+	return container.NewGridWithColumns(2, buttons...)
+}
+
 // Run starts the Fyne event loop and blocks until the application quits.
 func (u *UI) Run() {
+	if isMobile() {
+		// On the desktop the schedulers run all the time; a phone stops
+		// background apps, so missed work is caught up on every return.
+		u.app.Lifecycle().SetOnEnteredForeground(func() {
+			if u.cb.OnForeground != nil {
+				go u.cb.OnForeground()
+			}
+		})
+	}
+	if u.desk == nil || isMobile() {
+		// No system tray (Android): the status window is the main screen.
+		u.statusOpen = true
+		u.statusWin.SetMaster()
+		u.refreshStatus()
+		u.statusWin.Show()
+	}
 	u.app.Run()
 }
 
@@ -253,6 +309,7 @@ func (u *UI) refreshTray() {
 	have := u.haveResult
 	next := u.next
 	autostart := u.autostart
+	clientsBusy := u.clientsBusy
 	u.mu.Unlock()
 
 	statusText := "Проверка ещё не выполнялась"
@@ -279,6 +336,11 @@ func (u *UI) refreshTray() {
 	nextItem := fyne.NewMenuItem(nextText, nil)
 	nextItem.Disabled = true
 
+	clientsItem := fyne.NewMenuItem("Клиенты: ошибки и молчание…", func() { u.ShowClientsWindow() })
+	if clientsBusy {
+		clientsItem.Label = "Клиенты: идёт чтение почты…"
+	}
+
 	autostartItem := fyne.NewMenuItem("Запускать с Windows", func() {
 		u.toggleAutostart()
 	})
@@ -291,6 +353,7 @@ func (u *UI) refreshTray() {
 		checkItem,
 		fyne.NewMenuItem("Открыть окно состояния", func() { u.ShowStatus() }),
 		fyne.NewMenuItem("Информация по письмам…", func() { u.ShowMailReport() }),
+		clientsItem,
 		fyne.NewMenuItemSeparator(),
 		fyne.NewMenuItem("Настройки…", func() { u.ShowSettings() }),
 		autostartItem,
@@ -397,6 +460,7 @@ func (u *UI) buildStatusWindow() fyne.Window {
 	})
 	settingsBtn := widget.NewButton("Настройки", func() { u.ShowSettings() })
 	mailBtn := widget.NewButton("Письма…", func() { u.ShowMailReport() })
+	clientsBtn := widget.NewButton("Клиенты…", func() { u.ShowClientsWindow() })
 	logBtn := widget.NewButton("Журнал", func() {
 		if u.cb.LogPath != nil {
 			if err := platform.OpenFile(u.cb.LogPath()); err != nil {
@@ -410,12 +474,16 @@ func (u *UI) buildStatusWindow() fyne.Window {
 	u.statusSpinner.Hide()
 
 	header := container.NewVBox(u.statusTitle, u.statusSummary)
+	var buttons fyne.CanvasObject
+	if isMobile() {
+		// No log viewer and no "hide" on a phone; the buttons go in a grid.
+		buttons = container.NewVBox(u.statusSpinner, buttonRow(checkBtn, clientsBtn, mailBtn, settingsBtn))
+	} else {
+		buttons = container.NewHBox(u.statusSpinner, layout.NewSpacer(), checkBtn, clientsBtn, mailBtn, settingsBtn, logBtn, hideBtn)
+	}
 	body := container.NewBorder(
 		header,
-		container.NewVBox(
-			container.NewHBox(u.statusSpinner, layout.NewSpacer(), checkBtn, mailBtn, settingsBtn, logBtn, hideBtn),
-			u.statusMeta,
-		),
+		container.NewVBox(buttons, u.statusMeta),
 		nil, nil,
 		u.statusMessages,
 	)
@@ -423,10 +491,14 @@ func (u *UI) buildStatusWindow() fyne.Window {
 	w.SetContent(container.NewPadded(body))
 	w.Resize(fyne.NewSize(620, 460))
 	w.CenterOnScreen()
-	w.SetCloseIntercept(func() {
-		u.statusOpen = false
-		w.Hide()
-	})
+	if !isMobile() {
+		// On the desktop the window only hides, the app stays in the tray.
+		// On Android it is the main screen and "back" closes the app.
+		w.SetCloseIntercept(func() {
+			u.statusOpen = false
+			w.Hide()
+		})
+	}
 	return w
 }
 
@@ -518,6 +590,9 @@ func (u *UI) ShowError(title string, err error) {
 }
 
 func (u *UI) activeWindow() fyne.Window {
+	if u.clientsWin != nil && u.clientsOpen {
+		return u.clientsWin.w
+	}
 	if u.mailWin != nil && u.mailOpen {
 		return u.mailWin.w
 	}

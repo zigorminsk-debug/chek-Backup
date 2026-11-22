@@ -127,7 +127,8 @@ func (u *UI) buildMailReportWindow() *mailReportWindow {
 		"Программа войдёт в ящик %s на %s (папка %s) по логину и паролю из настроек и соберёт сведения о письмах "+
 			"за выбранный период: отправитель, получатели, тема, дата, размер, вложения, прочитано ли письмо, "+
 			"а для отчётов о бэкапе — успех или ошибка. Итоги по дням покажут дни без писем о бэкапе.\n\n"+
-			"Результат сохраняется в CSV (открывается в Excel), JSON и TXT в папке отчётов.",
+			"Результат сохраняется в CSV (открывается в Excel), JSON и TXT в папке отчётов. "+
+			"Письма также пополняют список клиентов (окно «Клиенты»).",
 		cfg.IMAP.Username, cfg.IMAP.Host, cfg.IMAP.Mailbox))
 	m.summary.Wrapping = fyne.TextWrapWord
 
@@ -177,11 +178,11 @@ func (u *UI) buildMailReportWindow() *mailReportWindow {
 	)
 	top := container.NewVBox(
 		options,
-		container.NewHBox(m.collectBtn, m.stopBtn, layout.NewSpacer(), m.openCSV, m.saveAsBtn, folderBtn),
+		mailButtons(m, folderBtn),
 		m.progress,
 		m.stage,
 	)
-	content := container.NewBorder(top, container.NewHBox(layout.NewSpacer(), closeBtn), nil, nil, m.tabs)
+	content := container.NewBorder(top, buttonRow(layout.NewSpacer(), closeBtn), nil, nil, m.tabs)
 	w.SetContent(container.NewPadded(content))
 	w.Resize(fyne.NewSize(980, 680))
 	w.CenterOnScreen()
@@ -190,6 +191,15 @@ func (u *UI) buildMailReportWindow() *mailReportWindow {
 		w.Hide()
 	})
 	return m
+}
+
+// mailButtons returns the action buttons; files cannot be opened with an
+// external program on Android, so only "save as" is offered there.
+func mailButtons(m *mailReportWindow, folderBtn *widget.Button) *fyne.Container {
+	if isMobile() {
+		return buttonRow(m.collectBtn, m.stopBtn, m.saveAsBtn)
+	}
+	return container.NewHBox(m.collectBtn, m.stopBtn, layout.NewSpacer(), m.openCSV, m.saveAsBtn, folderBtn)
 }
 
 // cell returns the text of one table cell.
