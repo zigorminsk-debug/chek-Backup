@@ -8,10 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/zigorminsk-debug/chek-Backup/internal/checker"
+	"github.com/zigorminsk-debug/chek-Backup/internal/collector"
 	"github.com/zigorminsk-debug/chek-Backup/internal/config"
 	"github.com/zigorminsk-debug/chek-Backup/internal/logx"
 	"github.com/zigorminsk-debug/chek-Backup/internal/platform"
@@ -27,6 +30,10 @@ var version = "dev"
 func main() {
 	autostartFlag := flag.Bool("autostart", false, "программа запущена при входе в Windows")
 	showVersion := flag.Bool("version", false, "показать версию и выйти")
+	collectFlag := flag.Bool("collect", false, "войти в почтовый ящик, собрать информацию по письмам, сохранить отчёт и выйти")
+	collectDays := flag.Int("days", 30, "для -collect: сколько последних дней собирать (0 — весь ящик)")
+	collectOut := flag.String("out", "", "для -collect: папка или файл отчёта (.csv, .json, .txt); по умолчанию %APPDATA%\\ChekBackup\\reports")
+	headersOnly := flag.Bool("headers-only", false, "для -collect: читать только заголовки, не загружая письма")
 	flag.Parse()
 
 	if *showVersion {
@@ -79,6 +86,17 @@ func main() {
 	}
 	if migratedHost != "" {
 		log.Infof("сервер IMAP в настройках исправлен автоматически: %s", migratedHost)
+	}
+
+	if *collectFlag {
+		// Headless mode for the task scheduler or scripts. It does not
+		// take the single instance lock, so it works next to the tray app.
+		if err := runCollect(cfg, log, *collectDays, *collectOut, !*headersOnly); err != nil {
+			log.Errorf("сбор информации по письмам: %v", err)
+			_ = log.Close()
+			os.Exit(1)
+		}
+		return
 	}
 
 	alreadyRunning, release, err := platform.SingleInstance(platform.AppName)
@@ -145,10 +163,15 @@ func (c *controller) run() {
 	c.mu.Unlock()
 
 	c.ui = ui.New(c.cfg, c.log, ui.Callbacks{
-		CheckNow:   func() { go c.checkNow("вручную") },
-		SaveConfig: c.saveConfig,
-		TestConfig: c.testConfig,
-		Diagnose:   c.diagnose,
+		CheckNow:    func() { go c.checkNow("вручную") },
+		SaveConfig:  c.saveConfig,
+		TestConfig:  c.testConfig,
+		Diagnose:    c.diagnose,
+		CollectMail: c.collectMail,
+		ReportsDir: func() string {
+			dir, _ := platform.ReportsDir()
+			return dir
+		},
 		Quit:       c.quit,
 		LogPath:    func() string { return c.log.Path() },
 		ConfigPath: func() string { return c.cfgPath },
@@ -323,6 +346,87 @@ func (c *controller) testConfig(cfg *config.Config) error {
 		return err
 	}
 	return nil
+}
+
+// collectMail logs in to the mailbox with the current settings, gathers
+// information about the messages of the period and saves the report as CSV,
+// JSON and text into the reports folder.
+func (c *controller) collectMail(ctx context.Context, opt collector.Options) (*collector.Report, collector.Files, error) {
+	c.mu.Lock()
+	cfg := c.cfg
+	c.mu.Unlock()
+	return collectAndSave(ctx, cfg, c.log, opt, "")
+}
+
+// collectAndSave runs one collection. out is a folder or a file name; an empty
+// value means the default reports folder.
+func collectAndSave(ctx context.Context, cfg *config.Config, log *logx.Logger, opt collector.Options, out string) (*collector.Report, collector.Files, error) {
+	var files collector.Files
+	coll, err := collector.New(cfg, log)
+	if err != nil {
+		return nil, files, err
+	}
+	rep, collectErr := coll.Collect(ctx, opt)
+	if rep == nil || (collectErr != nil && len(rep.Messages) == 0) {
+		return rep, files, collectErr
+	}
+	switch ext := strings.ToLower(filepath.Ext(out)); {
+	case out != "" && (ext == ".csv" || ext == ".json" || ext == ".txt"):
+		if err := collector.SaveAs(out, rep); err != nil {
+			return rep, files, fmt.Errorf("не удалось сохранить отчёт: %w", err)
+		}
+		switch ext {
+		case ".csv":
+			files.CSV = out
+		case ".json":
+			files.JSON = out
+		default:
+			files.Text = out
+		}
+	default:
+		dir := out
+		if dir == "" {
+			if dir, err = platform.ReportsDir(); err != nil {
+				return rep, files, fmt.Errorf("не удалось создать папку отчётов: %w", err)
+			}
+		}
+		if files, err = collector.Save(dir, rep); err != nil {
+			return rep, files, fmt.Errorf("не удалось сохранить отчёт: %w", err)
+		}
+	}
+	if log != nil {
+		log.Infof("отчёт по письмам сохранён: %s", strings.Join(nonEmpty(files.CSV, files.JSON, files.Text), ", "))
+	}
+	return rep, files, collectErr
+}
+
+func nonEmpty(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// runCollect implements the -collect command line mode.
+func runCollect(cfg *config.Config, log *logx.Logger, days int, out string, bodies bool) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	opt := collector.Days(days, time.Now())
+	opt.FetchBodies = bodies
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	rep, files, err := collectAndSave(ctx, cfg, log, opt, out)
+	if rep != nil && (err == nil || len(rep.Messages) > 0) {
+		fmt.Fprint(os.Stdout, rep.Text())
+		for _, f := range nonEmpty(files.CSV, files.JSON, files.Text) {
+			fmt.Fprintln(os.Stdout, "Сохранено:", f)
+		}
+	}
+	return err
 }
 
 func (c *controller) quit() {

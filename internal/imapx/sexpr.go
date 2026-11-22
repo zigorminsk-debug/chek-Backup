@@ -145,17 +145,37 @@ func parseFetch(line string) (header Header, ok bool, err error) {
 			header.UID = uint32(uid)
 		case "INTERNALDATE":
 			internalDate = val.atom
+		case "RFC822.SIZE":
+			if size, convErr := strconv.ParseInt(val.atom, 10, 64); convErr == nil && size >= 0 {
+				header.Size = size
+			}
+		case "FLAGS":
+			if val.isList {
+				for _, f := range val.list {
+					if f != nil && f.atom != "" {
+						header.Flags = append(header.Flags, f.atom)
+					}
+				}
+			}
 		case "ENVELOPE":
+			// ENVELOPE: date, subject, from, sender, reply-to, to, cc, bcc,
+			// in-reply-to, message-id (RFC 3501, 7.4.2).
 			header.Subject = DecodeHeader(val.item(1).String())
 			header.From = parseAddressList(val.item(2))
+			header.To = parseAddressList(val.item(5))
+			header.Cc = parseAddressList(val.item(6))
+			header.MessageID = strings.TrimSpace(val.item(9).String())
 			if d, parseErr := parseMailDate(val.item(0).String()); parseErr == nil && !d.IsZero() {
 				header.Date = d
 			}
 		}
 	}
-	if header.Date.IsZero() && internalDate != "" {
+	if internalDate != "" {
 		if d, parseErr := parseInternalDate(internalDate); parseErr == nil {
-			header.Date = d
+			header.InternalDate = d
+			if header.Date.IsZero() {
+				header.Date = d
+			}
 		}
 	}
 	return header, true, nil

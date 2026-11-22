@@ -4,6 +4,7 @@
 package ui
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"image/color"
@@ -21,6 +22,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/zigorminsk-debug/chek-Backup/internal/checker"
+	"github.com/zigorminsk-debug/chek-Backup/internal/collector"
 	"github.com/zigorminsk-debug/chek-Backup/internal/config"
 	"github.com/zigorminsk-debug/chek-Backup/internal/logx"
 	"github.com/zigorminsk-debug/chek-Backup/internal/platform"
@@ -44,6 +46,11 @@ type Callbacks struct {
 	TestConfig func(*config.Config) error
 	// Diagnose checks DNS, TCP, TLS and the IMAP greeting step by step.
 	Diagnose func(*config.Config) *probe.Report
+	// CollectMail logs in to the mailbox, gathers information about the
+	// messages of a period and saves the report files.
+	CollectMail func(ctx context.Context, opt collector.Options) (*collector.Report, collector.Files, error)
+	// ReportsDir returns the folder with the saved mail reports.
+	ReportsDir func() string
 	// Quit terminates the application.
 	Quit func()
 	// LogPath returns the log file location.
@@ -70,6 +77,7 @@ type UI struct {
 	statusWin   fyne.Window
 	alertWin    fyne.Window
 	settingsWin fyne.Window
+	mailWin     *mailReportWindow
 
 	checking     bool
 	last         checker.Result
@@ -78,6 +86,7 @@ type UI struct {
 	autostart    bool
 	statusOpen   bool
 	settingsOpen bool
+	mailOpen     bool
 
 	// Status window widgets.
 	statusTitle    *canvas.Text
@@ -281,6 +290,7 @@ func (u *UI) refreshTray() {
 		fyne.NewMenuItemSeparator(),
 		checkItem,
 		fyne.NewMenuItem("Открыть окно состояния", func() { u.ShowStatus() }),
+		fyne.NewMenuItem("Информация по письмам…", func() { u.ShowMailReport() }),
 		fyne.NewMenuItemSeparator(),
 		fyne.NewMenuItem("Настройки…", func() { u.ShowSettings() }),
 		autostartItem,
@@ -386,6 +396,7 @@ func (u *UI) buildStatusWindow() fyne.Window {
 		}
 	})
 	settingsBtn := widget.NewButton("Настройки", func() { u.ShowSettings() })
+	mailBtn := widget.NewButton("Письма…", func() { u.ShowMailReport() })
 	logBtn := widget.NewButton("Журнал", func() {
 		if u.cb.LogPath != nil {
 			if err := platform.OpenFile(u.cb.LogPath()); err != nil {
@@ -402,7 +413,7 @@ func (u *UI) buildStatusWindow() fyne.Window {
 	body := container.NewBorder(
 		header,
 		container.NewVBox(
-			container.NewHBox(u.statusSpinner, layout.NewSpacer(), checkBtn, settingsBtn, logBtn, hideBtn),
+			container.NewHBox(u.statusSpinner, layout.NewSpacer(), checkBtn, mailBtn, settingsBtn, logBtn, hideBtn),
 			u.statusMeta,
 		),
 		nil, nil,
@@ -507,6 +518,9 @@ func (u *UI) ShowError(title string, err error) {
 }
 
 func (u *UI) activeWindow() fyne.Window {
+	if u.mailWin != nil && u.mailOpen {
+		return u.mailWin.w
+	}
 	if u.settingsWin != nil && u.settingsOpen {
 		return u.settingsWin
 	}

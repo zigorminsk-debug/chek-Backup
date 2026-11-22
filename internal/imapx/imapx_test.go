@@ -354,3 +354,137 @@ func TestTextBodyMultipart(t *testing.T) {
 		t.Fatalf("бинарное вложение попало в текст: %q", body)
 	}
 }
+
+func TestParseFetchExtendedFields(t *testing.T) {
+	line := `* 5 FETCH (UID 900 FLAGS (\Seen \Flagged) INTERNALDATE "17-Nov-2026 03:00:05 +0300" RFC822.SIZE 4321 ` +
+		`ENVELOPE ("Tue, 17 Nov 2026 03:00:00 +0300" "Backup completed" (("Veeam" NIL "backup" "csl.by")) NIL NIL ` +
+		`((NIL NIL "admin" "csl.by") ("Иван" NIL "ivan" "csl.by")) ((NIL NIL "boss" "csl.by")) NIL NIL "<abc@csl.by>"))`
+	h, ok, err := parseFetch(line)
+	if err != nil || !ok {
+		t.Fatalf("parseFetch: ok=%v err=%v", ok, err)
+	}
+	if h.UID != 900 || h.Size != 4321 {
+		t.Errorf("UID %d, размер %d", h.UID, h.Size)
+	}
+	if !h.Seen() || !h.HasFlag(`\flagged`) {
+		t.Errorf("флаги: %v", h.Flags)
+	}
+	if len(h.To) != 2 || h.To[0] != "admin@csl.by" || h.To[1] != "Иван <ivan@csl.by>" {
+		t.Errorf("кому: %v", h.To)
+	}
+	if len(h.Cc) != 1 || h.Cc[0] != "boss@csl.by" {
+		t.Errorf("копия: %v", h.Cc)
+	}
+	if h.MessageID != "<abc@csl.by>" {
+		t.Errorf("Message-ID: %q", h.MessageID)
+	}
+	wantInternal := time.Date(2026, 11, 17, 3, 0, 5, 0, time.FixedZone("", 3*3600))
+	if !h.InternalDate.Equal(wantInternal) {
+		t.Errorf("INTERNALDATE: %s", h.InternalDate)
+	}
+	if h.Date.Equal(h.InternalDate) {
+		t.Errorf("дата письма должна браться из ENVELOPE: %s", h.Date)
+	}
+}
+
+func TestParseMailboxStatus(t *testing.T) {
+	st := parseMailboxStatus("INBOX", []respLine{
+		{text: `* FLAGS (\Answered \Flagged \Deleted \Seen \Draft)`},
+		{text: `* 172 EXISTS`},
+		{text: `* 1 RECENT`},
+		{text: `* OK [UNSEEN 12] Message 12 is first unseen`},
+		{text: `* OK [UIDVALIDITY 3857529045] UIDs valid`},
+		{text: `* OK [UIDNEXT 4392] Predicted next UID`},
+	})
+	if st.Exists != 172 || st.Recent != 1 || st.UIDValidity != 3857529045 || st.UIDNext != 4392 || st.Name != "INBOX" {
+		t.Errorf("статус: %+v", st)
+	}
+}
+
+func TestHeadersBetweenWholeMailbox(t *testing.T) {
+	srv := newFakeServer(t, nil, []string{
+		`UID 101 FLAGS (\Seen) RFC822.SIZE 100 ` + envelopeLine(101, "16-Nov-2026 03:10:00 +0300", "Backup completed", "backup", "csl.by")[len("UID 101 "):],
+	})
+	host, port := srv.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, Options{Host: host, Port: port, Mode: TLSNone, Username: "u", Password: "p", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	if st := client.Status(); st.Exists != 2 || st.UIDValidity != 1 {
+		t.Errorf("статус после EXAMINE: %+v", st)
+	}
+	headers, err := client.HeadersBetween(ctx, time.Time{}, time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("HeadersBetween: %v", err)
+	}
+	if len(headers) != 1 || !headers[0].Seen() || headers[0].Size != 100 {
+		t.Fatalf("заголовки: %+v", headers)
+	}
+	var search, fetch string
+	for _, cmd := range srv.commands {
+		if strings.Contains(cmd, "UID SEARCH") {
+			search = cmd
+		}
+		if strings.Contains(cmd, "UID FETCH") {
+			fetch = cmd
+		}
+	}
+	if !strings.HasSuffix(search, "UID SEARCH BEFORE 20-Nov-2026") {
+		t.Errorf("команда поиска: %q", search)
+	}
+	if !strings.Contains(fetch, "FLAGS") || !strings.Contains(fetch, "RFC822.SIZE") {
+		t.Errorf("команда FETCH: %q", fetch)
+	}
+}
+
+func TestAnalyzeAttachments(t *testing.T) {
+	raw := "From: a@b.c\r\n" +
+		"Subject: =?utf-8?B?0J7RgtGH0ZHRgg==?=\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"X\"\r\n" +
+		"\r\n" +
+		"--X\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"Y\"\r\n" +
+		"\r\n" +
+		"--Y\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Всё хорошо\r\n" +
+		"--Y\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n" +
+		"\r\n" +
+		"<p>Всё хорошо</p>\r\n" +
+		"--Y--\r\n" +
+		"--X\r\n" +
+		"Content-Type: application/pdf; name=\"report.pdf\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"\r\n" +
+		"JVBERi0xLjQK\r\n" +
+		"--X\r\n" +
+		"Content-Type: text/plain\r\n" +
+		"Content-Disposition: attachment\r\n" +
+		"\r\n" +
+		"abc\r\n" +
+		"--X--\r\n"
+	d := Analyze([]byte(raw))
+	if d.Subject != "Отчёт" {
+		t.Errorf("тема: %q", d.Subject)
+	}
+	if !strings.Contains(d.Text, "Всё хорошо") {
+		t.Errorf("текст: %q", d.Text)
+	}
+	if len(d.Attachments) != 2 {
+		t.Fatalf("вложения: %+v", d.Attachments)
+	}
+	if a := d.Attachments[0]; a.Name != "report.pdf" || a.ContentType != "application/pdf" || a.Size != 9 {
+		t.Errorf("первое вложение: %+v", a)
+	}
+	if a := d.Attachments[1]; a.Name != "" || a.ContentType != "text/plain" || a.Size != 3 {
+		t.Errorf("второе вложение: %+v", a)
+	}
+	if got := Attachments([]byte("Subject: x\r\n\r\nтело")); len(got) != 0 {
+		t.Errorf("у простого письма не должно быть вложений: %+v", got)
+	}
+}

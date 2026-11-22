@@ -104,26 +104,32 @@ func New(cfg *config.Config, log *logx.Logger) (*Checker, error) {
 // IMAPOpener returns an Opener for the given configuration.
 func IMAPOpener(cfg *config.Config) Opener {
 	return func(ctx context.Context) (Mailbox, func() error, error) {
-		password, err := cfg.Password()
-		if err != nil {
-			return nil, nil, err
-		}
-		client, err := imapx.Dial(ctx, imapx.Options{
-			Host:               cfg.IMAP.Host,
-			Port:               cfg.IMAP.Port,
-			Mode:               imapx.TLSMode(cfg.IMAP.Mode),
-			Username:           cfg.IMAP.Username,
-			Password:           password,
-			Mailbox:            cfg.IMAP.Mailbox,
-			Timeout:            cfg.Timeout(),
-			InsecureSkipVerify: cfg.IMAP.InsecureSkipVerify,
-			MaxLiteralBytes:    4 << 20,
-		})
+		client, err := DialIMAP(ctx, cfg)
 		if err != nil {
 			return nil, nil, err
 		}
 		return client, client.Close, nil
 	}
+}
+
+// DialIMAP logs in to the configured mailbox with the stored login and
+// password and opens the folder read only. The caller must Close the client.
+func DialIMAP(ctx context.Context, cfg *config.Config) (*imapx.Client, error) {
+	password, err := cfg.Password()
+	if err != nil {
+		return nil, err
+	}
+	return imapx.Dial(ctx, imapx.Options{
+		Host:               cfg.IMAP.Host,
+		Port:               cfg.IMAP.Port,
+		Mode:               imapx.TLSMode(cfg.IMAP.Mode),
+		Username:           cfg.IMAP.Username,
+		Password:           password,
+		Mailbox:            cfg.IMAP.Mailbox,
+		Timeout:            cfg.Timeout(),
+		InsecureSkipVerify: cfg.IMAP.InsecureSkipVerify,
+		MaxLiteralBytes:    4 << 20,
+	})
 }
 
 // WithNow overrides the clock, which keeps the tests deterministic.

@@ -52,3 +52,17 @@ func StatePath() (string, error) {
 	}
 	return filepath.Join(dir, "state.json"), nil
 }
+
+// ReportsDir is the folder for the mail reports (CSV, JSON, TXT) inside the
+// data directory: %APPDATA%\ChekBackup\reports on Windows.
+func ReportsDir() (string, error) {
+	dir, err := DataDir()
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Join(dir, "reports")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}

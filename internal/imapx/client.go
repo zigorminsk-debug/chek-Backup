@@ -54,6 +54,41 @@ type Header struct {
 	Date    time.Time
 	From    []string
 	Subject string
+	// To and Cc hold the recipients from the ENVELOPE.
+	To []string
+	Cc []string
+	// MessageID is the Message-ID header without changes.
+	MessageID string
+	// InternalDate is the moment the server received the message.
+	InternalDate time.Time
+	// Size is the RFC822.SIZE of the message in bytes.
+	Size int64
+	// Flags are the IMAP flags such as \Seen or \Flagged.
+	Flags []string
+}
+
+// HasFlag reports whether the message carries the given flag (case
+// insensitive, for example `\Seen`).
+func (h Header) HasFlag(flag string) bool {
+	for _, f := range h.Flags {
+		if strings.EqualFold(f, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// Seen reports whether the message has been read.
+func (h Header) Seen() bool { return h.HasFlag(`\Seen`) }
+
+// MailboxStatus is the information the server reports when the mailbox is
+// opened.
+type MailboxStatus struct {
+	Name        string
+	Exists      int
+	Recent      int
+	UIDValidity uint32
+	UIDNext     uint32
 }
 
 // Error is a negative IMAP response (NO or BAD).
@@ -80,6 +115,7 @@ type Client struct {
 	timeout time.Duration
 	maxLit  int
 	mailbox string
+	status  MailboxStatus
 }
 
 // Dial connects, authenticates and selects the configured mailbox in read
@@ -150,11 +186,61 @@ func Dial(ctx context.Context, opt Options) (*Client, error) {
 		}
 		return nil, err
 	}
-	if _, err := c.command(ctx, "EXAMINE %s", quote(opt.Mailbox)); err != nil {
+	lines, err := c.command(ctx, "EXAMINE %s", quote(opt.Mailbox))
+	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("imapx: не удалось открыть ящик %q: %w", opt.Mailbox, err)
 	}
+	c.status = parseMailboxStatus(opt.Mailbox, lines)
 	return c, nil
+}
+
+// Status returns what the server reported when the mailbox was opened: the
+// number of messages, UIDVALIDITY and UIDNEXT.
+func (c *Client) Status() MailboxStatus {
+	if c == nil {
+		return MailboxStatus{}
+	}
+	return c.status
+}
+
+// parseMailboxStatus extracts EXISTS, RECENT, UIDVALIDITY and UIDNEXT from the
+// untagged responses of SELECT/EXAMINE.
+func parseMailboxStatus(name string, lines []respLine) MailboxStatus {
+	st := MailboxStatus{Name: name}
+	for _, line := range lines {
+		fields := strings.Fields(line.text)
+		if len(fields) < 3 || fields[0] != "*" {
+			continue
+		}
+		switch {
+		case strings.EqualFold(fields[2], "EXISTS"):
+			if v, err := strconv.Atoi(fields[1]); err == nil {
+				st.Exists = v
+			}
+		case strings.EqualFold(fields[2], "RECENT"):
+			if v, err := strconv.Atoi(fields[1]); err == nil {
+				st.Recent = v
+			}
+		case strings.EqualFold(fields[1], "OK") && strings.HasPrefix(fields[2], "["):
+			code := strings.ToUpper(strings.TrimPrefix(fields[2], "["))
+			if len(fields) < 4 {
+				continue
+			}
+			value := strings.TrimRight(fields[3], "]")
+			v, err := strconv.ParseUint(value, 10, 32)
+			if err != nil {
+				continue
+			}
+			switch code {
+			case "UIDVALIDITY":
+				st.UIDValidity = uint32(v)
+			case "UIDNEXT":
+				st.UIDNext = uint32(v)
+			}
+		}
+	}
+	return st
 }
 
 // Close logs out and closes the connection.
@@ -210,10 +296,28 @@ func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
 // Headers returns the headers of every message that is newer than since,
 // ordered by UID.
 func (c *Client) Headers(ctx context.Context, since time.Time) ([]Header, error) {
+	return c.HeadersBetween(ctx, since, time.Time{})
+}
+
+// HeadersBetween returns the headers of the messages received on or after the
+// day of since and before the day of before. A zero since means "from the very
+// first message", a zero before means "up to now". IMAP compares calendar
+// days only (RFC 3501 SEARCH SINCE/BEFORE), so callers that need exact times
+// must filter the result by InternalDate or Date themselves.
+func (c *Client) HeadersBetween(ctx context.Context, since, before time.Time) ([]Header, error) {
 	c.deadline(ctx)
 	// IMAP always uses English month names, independent of the locale.
-	date := since.Format("2-Jan-2006")
-	lines, err := c.command(ctx, "UID SEARCH SINCE %s", date)
+	var criteria []string
+	if !since.IsZero() {
+		criteria = append(criteria, "SINCE "+since.Format("2-Jan-2006"))
+	}
+	if !before.IsZero() {
+		criteria = append(criteria, "BEFORE "+before.Format("2-Jan-2006"))
+	}
+	if len(criteria) == 0 {
+		criteria = append(criteria, "ALL")
+	}
+	lines, err := c.command(ctx, "UID SEARCH %s", strings.Join(criteria, " "))
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +334,7 @@ func (c *Client) Headers(ctx context.Context, since time.Time) ([]Header, error)
 		}
 		set := joinUIDs(uids[start:end])
 		c.deadline(ctx)
-		lines, err := c.command(ctx, "UID FETCH %s (UID INTERNALDATE ENVELOPE)", set)
+		lines, err := c.command(ctx, "UID FETCH %s (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)", set)
 		if err != nil {
 			return out, err
 		}
@@ -240,6 +344,9 @@ func (c *Client) Headers(ctx context.Context, since time.Time) ([]Header, error)
 				continue
 			}
 			out = append(out, h)
+		}
+		if err := ctx.Err(); err != nil {
+			return out, err
 		}
 	}
 	return out, nil
